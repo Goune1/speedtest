@@ -58,7 +58,8 @@ async function measurePing(): Promise<{ ping: number; jitter: number }> {
 async function measureDownload(
   onSample?: (sample: SpeedSample, progress: number) => void
 ): Promise<number> {
-  const { signal, clear } = withTimeout(DOWNLOAD_HARD_TIMEOUT_MS);
+  const controller = new AbortController();
+  const hardTimer = setTimeout(() => controller.abort(), DOWNLOAD_HARD_TIMEOUT_MS);
   const start = performance.now();
   let lastTime = start;
   let lastBytes = 0;
@@ -67,7 +68,7 @@ async function measureDownload(
   try {
     const res = await fetch(`/api/download?bytes=${DOWNLOAD_BYTES}&_=${Date.now()}`, {
       cache: "no-store",
-      signal,
+      signal: controller.signal,
     });
     const reader = res.body?.getReader();
     if (!reader) return 0;
@@ -75,7 +76,7 @@ async function measureDownload(
     for (;;) {
       const now0 = performance.now();
       if (now0 - start > DOWNLOAD_DURATION_MS) {
-        await reader.cancel().catch(() => {});
+        controller.abort();
         break;
       }
 
@@ -99,7 +100,7 @@ async function measureDownload(
   } catch {
     // network stalled or aborted: fall through and report what we measured
   } finally {
-    clear();
+    clearTimeout(hardTimer);
   }
 
   const elapsedSec = (performance.now() - start) / 1000;
