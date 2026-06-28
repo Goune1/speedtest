@@ -20,17 +20,33 @@ export interface SpeedTestCallbacks {
 }
 
 const PING_SAMPLES = 12;
+const PING_TIMEOUT_MS = 4000;
 const DOWNLOAD_BYTES = 90 * 1024 * 1024;
 const DOWNLOAD_DURATION_MS = 9000;
+const DOWNLOAD_HARD_TIMEOUT_MS = DOWNLOAD_DURATION_MS + 4000;
 const UPLOAD_BYTES = 24 * 1024 * 1024;
 const UPLOAD_CHUNK = 1 * 1024 * 1024;
+const UPLOAD_CHUNK_TIMEOUT_MS = 6000;
+
+function withTimeout(ms: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
 
 async function measurePing(): Promise<{ ping: number; jitter: number }> {
   const times: number[] = [];
   for (let i = 0; i < PING_SAMPLES; i++) {
+    const { signal, clear } = withTimeout(PING_TIMEOUT_MS);
     const start = performance.now();
-    await fetch(`/api/ping?_=${Date.now()}-${i}`, { cache: "no-store" });
-    times.push(performance.now() - start);
+    try {
+      await fetch(`/api/ping?_=${Date.now()}-${i}`, { cache: "no-store", signal });
+      times.push(performance.now() - start);
+    } catch {
+      times.push(PING_TIMEOUT_MS);
+    } finally {
+      clear();
+    }
   }
   const sorted = [...times].sort((a, b) => a - b);
   const ping = sorted[Math.floor(sorted.length / 2)];
@@ -42,43 +58,52 @@ async function measurePing(): Promise<{ ping: number; jitter: number }> {
 async function measureDownload(
   onSample?: (sample: SpeedSample, progress: number) => void
 ): Promise<number> {
-  const res = await fetch(`/api/download?bytes=${DOWNLOAD_BYTES}&_=${Date.now()}`, {
-    cache: "no-store",
-  });
-  const reader = res.body?.getReader();
-  if (!reader) return 0;
-
+  const { signal, clear } = withTimeout(DOWNLOAD_HARD_TIMEOUT_MS);
   const start = performance.now();
   let lastTime = start;
   let lastBytes = 0;
   let totalBytes = 0;
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    totalBytes += value?.byteLength ?? 0;
-    const now = performance.now();
+  try {
+    const res = await fetch(`/api/download?bytes=${DOWNLOAD_BYTES}&_=${Date.now()}`, {
+      cache: "no-store",
+      signal,
+    });
+    const reader = res.body?.getReader();
+    if (!reader) return 0;
 
-    if (now - lastTime > 150) {
-      const intervalBytes = totalBytes - lastBytes;
-      const intervalSec = (now - lastTime) / 1000;
-      const instMbps = (intervalBytes * 8) / intervalSec / 1_000_000;
-      onSample?.(
-        { t: now - start, mbps: instMbps },
-        Math.min(totalBytes / DOWNLOAD_BYTES, 1)
-      );
-      lastTime = now;
-      lastBytes = totalBytes;
-    }
+    for (;;) {
+      const now0 = performance.now();
+      if (now0 - start > DOWNLOAD_DURATION_MS) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
 
-    if (now - start > DOWNLOAD_DURATION_MS) {
-      await reader.cancel().catch(() => {});
-      break;
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value?.byteLength ?? 0;
+      const now = performance.now();
+
+      if (now - lastTime > 150) {
+        const intervalBytes = totalBytes - lastBytes;
+        const intervalSec = (now - lastTime) / 1000;
+        const instMbps = (intervalBytes * 8) / intervalSec / 1_000_000;
+        onSample?.(
+          { t: now - start, mbps: instMbps },
+          Math.min(totalBytes / DOWNLOAD_BYTES, 1)
+        );
+        lastTime = now;
+        lastBytes = totalBytes;
+      }
     }
+  } catch {
+    // network stalled or aborted: fall through and report what we measured
+  } finally {
+    clear();
   }
 
   const elapsedSec = (performance.now() - start) / 1000;
-  return (totalBytes * 8) / elapsedSec / 1_000_000;
+  return elapsedSec > 0 ? (totalBytes * 8) / elapsedSec / 1_000_000 : 0;
 }
 
 async function measureUpload(
@@ -92,12 +117,20 @@ async function measureUpload(
   const chunks = Math.ceil(UPLOAD_BYTES / UPLOAD_CHUNK);
 
   for (let i = 0; i < chunks; i++) {
+    const { signal, clear } = withTimeout(UPLOAD_CHUNK_TIMEOUT_MS);
     const chunkStart = performance.now();
-    await fetch("/api/upload", {
-      method: "POST",
-      body: payload,
-      cache: "no-store",
-    });
+    try {
+      await fetch("/api/upload", {
+        method: "POST",
+        body: payload,
+        cache: "no-store",
+        signal,
+      });
+    } catch {
+      clear();
+      break;
+    }
+    clear();
     const chunkEnd = performance.now();
     totalBytes += payload.byteLength;
 
@@ -107,10 +140,12 @@ async function measureUpload(
       { t: chunkEnd - start, mbps: instMbps },
       Math.min(totalBytes / UPLOAD_BYTES, 1)
     );
+
+    if (chunkEnd - start > DOWNLOAD_DURATION_MS) break;
   }
 
   const elapsedSec = (performance.now() - start) / 1000;
-  return (totalBytes * 8) / elapsedSec / 1_000_000;
+  return elapsedSec > 0 ? (totalBytes * 8) / elapsedSec / 1_000_000 : 0;
 }
 
 export async function runSpeedTest(
